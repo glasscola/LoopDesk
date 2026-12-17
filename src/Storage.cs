@@ -35,6 +35,33 @@ internal static class Storage {
             if(File.Exists(path)) File.Replace(tmp,path,path+".bak");else File.Move(tmp,path);
         } finally {if(File.Exists(tmp))File.Delete(tmp);}
     }
+    // Loads the saved library without ever letting a later save overwrite an unreadable file or its backup.
+    // An unreadable library is moved aside first, so the next save cannot rotate it into ".bak".
+    internal static Profile LoadLibrary(string path,out string notice) {
+        notice=null;
+        if(!File.Exists(path))return null;
+        Exception failure;
+        var loaded=TryLoad(path,out failure);
+        if(loaded!=null)return loaded;
+        string kept=path+".corrupt-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,6);
+        try {File.Move(path,kept);}
+        catch(Exception e) {throw new IOException("저장된 목록을 열 수 없고 안전하게 옮기지도 못했습니다. 변경 내용은 저장하지 않습니다: "+e.Message,failure);}
+        Exception backupFailure;
+        var backup=File.Exists(path+".bak")?TryLoad(path+".bak",out backupFailure):null;
+        notice=backup!=null
+            ?"저장된 목록이 손상되어 직전 백업으로 복구했습니다. 손상된 파일: "+Path.GetFileName(kept)
+            :"저장된 목록을 열 수 없어 새 목록으로 시작합니다. 원본은 "+Path.GetFileName(kept)+"로 보관했습니다: "+failure.Message;
+        return backup;
+    }
+    static Profile TryLoad(string path,out Exception failure) {
+        failure=null;
+        try {
+            var loaded=Read<Profile>(path);
+            if(loaded==null||loaded.Macros==null)throw new InvalidDataException("매크로 목록이 없습니다.");
+            foreach(var m in loaded.Macros)Validate(m);
+            return loaded;
+        } catch(Exception e) {failure=e;return null;}
+    }
     internal static void Validate(Macro m) {
         if(m==null || String.IsNullOrWhiteSpace(m.Name) || m.Name.Length>100 || m.Steps==null || m.Steps.Count>200100 || m.Keys==null || m.Keys.Length!=4)
             throw new InvalidDataException("매크로 파일 형식을 확인하세요.");

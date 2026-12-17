@@ -74,7 +74,50 @@ internal static class SelfCheck {
                 throw new Exception("Playback did not resume from the paused step.");
         }
         V6Checks.Run();
-        File.WriteAllText(path,"PASS: profile, shortcuts, backup, random timing, pause and cancellation, CSV, and removed-action preflight.\r\n");
+        StabilityChecks(path);
+        File.WriteAllText(path,"PASS: profile, shortcuts, backup, random timing, pause and cancellation, CSV, removed-action preflight, library recovery, undo budget and error log.\r\n");
+    }
+    static void StabilityChecks(string path) {
+        string dir=path+".stability";
+        if(Directory.Exists(dir))Directory.Delete(dir,true);
+        Directory.CreateDirectory(dir);
+        string library=Path.Combine(dir,"library.json");
+        string notice;
+        // 1. A missing library starts empty without a notice.
+        if(Storage.LoadLibrary(library,out notice)!=null||notice!=null)throw new Exception("A missing library must load as empty.");
+        // 2. A corrupt library recovers from .bak and is kept aside, and the next save keeps the backup.
+        var good=new Profile();good.Macros.Add(new Macro{Name="보존할 매크로"});
+        Storage.Write(library,good);Storage.Write(library,good);
+        File.WriteAllText(library,"{ broken");
+        var recovered=Storage.LoadLibrary(library,out notice);
+        if(recovered==null||recovered.Macros[0].Name!="보존할 매크로"||notice==null)throw new Exception("A corrupt library did not recover from its backup.");
+        if(File.Exists(library)||Directory.GetFiles(dir,"library.json.corrupt-*").Length!=1)throw new Exception("The corrupt library was not kept aside.");
+        Storage.Write(library,new Profile());
+        if(Storage.Read<Profile>(library+".bak").Macros[0].Name!="보존할 매크로")throw new Exception("Saving after recovery overwrote the backup.");
+        // 3. A corrupt library with no usable backup starts empty and still keeps the original.
+        File.Delete(library+".bak");File.WriteAllText(library,"{ broken");
+        if(Storage.LoadLibrary(library,out notice)!=null||notice==null||File.Exists(library)||
+           Directory.GetFiles(dir,"library.json.corrupt-*").Length!=2)throw new Exception("An unrecoverable library was not preserved.");
+        // 4. Undo history is bounded by level count and by total copied steps.
+        var big=new Stack<List<Step>>();
+        for(int i=0;i<5;i++)big.Push(Enumerable.Range(0,150000).Select(n=>new Step()).ToList());
+        var bounded=Desk.Bounded(big);
+        if(bounded.Count!=2||bounded.Peek()!=big.Peek())throw new Exception("Undo history exceeded its step budget or lost the newest snapshot.");
+        var many=new Stack<List<Step>>();
+        for(int i=0;i<20;i++)many.Push(new List<Step>{new Step{Delay=i}});
+        bounded=Desk.Bounded(many);
+        if(bounded.Count!=Desk.UndoLevels||bounded.Peek()[0].Delay!=19||bounded.Last()[0].Delay!=8)throw new Exception("Undo history must keep the newest 12 levels in order.");
+        var huge=new Stack<List<Step>>();huge.Push(Enumerable.Range(0,Desk.UndoStepBudget+1).Select(n=>new Step()).ToList());
+        if(Desk.Bounded(huge).Count!=1)throw new Exception("The newest snapshot must survive even above the budget.");
+        // 5. The error log stays near its size limit.
+        string previous=ErrorLog.Path;
+        try {
+            ErrorLog.Path=Path.Combine(dir,"error.log");
+            var error=new InvalidOperationException(new string('x',8000));
+            for(int i=0;i<80;i++)ErrorLog.Write("검사",error);
+            if(new FileInfo(ErrorLog.Path).Length>ErrorLog.MaxBytes+64*1024)throw new Exception("The error log grew past its limit.");
+        } finally {ErrorLog.Path=previous;}
+        Directory.Delete(dir,true);
     }
     internal static void Desktop(string path) {
         var text=new TextBox{FontSize=22,Name="FixtureInput",Margin=new Thickness(24)};

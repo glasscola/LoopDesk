@@ -96,13 +96,12 @@ internal sealed partial class Desk : Window {
         profile=new Profile();
         if(!test) {
             Directory.CreateDirectory(Storage.Home);
-            if(File.Exists(Storage.Library)) {
-                try {
-                    var loaded=Storage.Read<Profile>(Storage.Library);
-                    foreach(var m in loaded.Macros)Storage.Validate(m);
-                    profile=loaded;
-                } catch(Exception e) {Note("저장된 목록을 열 수 없습니다: "+e.Message,true);}
-            }
+            try {
+                string notice;
+                var loaded=Storage.LoadLibrary(Storage.Library,out notice);
+                if(loaded!=null)profile=loaded;
+                if(notice!=null)Note(notice,true);
+            } catch(Exception e) {saveBlocked=true;Note(e.Message,true);}
             var lp=Path.Combine(Storage.Home,"run.log");
             if(!profile.LogOff && File.Exists(lp)) logs.AddRange(File.ReadLines(lp).Reverse().Take(80));
         }
@@ -136,7 +135,7 @@ internal sealed partial class Desk : Window {
         On("Duplicate",Duplicate);
         On("DeleteMacro",()=>{
             if(MessageBox.Show(this,current.Name+" 매크로를 삭제할까요?","매크로 삭제",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
-            profile.Macros.Remove(current);if(profile.Macros.Count==0)profile.Macros.Add(new Macro());
+            profile.Macros.Remove(current);ForgetHistory(current);scheduled.Remove(current.Id);if(profile.Macros.Count==0)profile.Macros.Add(new Macro());
             current=profile.Macros[0];Changed();Register();
         });
         On("Import",Import); On("Export",Export);
@@ -241,7 +240,14 @@ internal sealed partial class Desk : Window {
         logs.Insert(0,line);if(logs.Count>80)logs.RemoveAt(80);
         if(!headless)try {File.WriteAllLines(Path.Combine(Storage.Home,"run.log"),logs.AsEnumerable().Reverse(),Encoding.UTF8);}catch{}
     }
-    void Save() {profile.SelectedMacro=current.Id;if(!headless)Storage.Write(Storage.Library,profile);}
+    bool saveBlocked;
+    void Save() {
+        profile.SelectedMacro=current.Id;
+        if(headless)return;
+        // Callers include event handlers without Safe(), so report instead of throwing.
+        if(saveBlocked){Note("저장된 목록을 보호하기 위해 저장하지 않았습니다. 프로그램을 다시 시작하세요.",true);return;}
+        Storage.Write(Storage.Library,profile);
+    }
     void Changed(int selection=-1) {Save();Refresh(selection);}
     void RefreshLibrary() {
         refreshing=true;
@@ -405,12 +411,25 @@ internal sealed partial class Desk : Window {
         int at=row.Number-1,to=at+delta;
         Mutate(()=>{current.Steps.RemoveAt(at);current.Steps.Insert(to,row.Step);},to);
     }
+    // Each snapshot is a deep copy, so a 200,000-step recording would hold millions of copies
+    // at 12 levels. Keep the newest snapshot and drop older ones past the step budget.
+    internal const int UndoLevels=12,UndoStepBudget=400000;
     void Snapshot(Macro m) {
         Stack<List<Step>> stack;
         if(!undo.TryGetValue(m.Id,out stack))undo[m.Id]=stack=new Stack<List<Step>>();
-        if(stack.Count>=12)undo[m.Id]=stack=new Stack<List<Step>>(stack.Take(11).Reverse());
         stack.Push(m.Steps.Select(s=>s.Copy()).ToList());
+        undo[m.Id]=Bounded(stack);
     }
+    internal static Stack<List<Step>> Bounded(Stack<List<Step>> stack) {
+        long total=0;int keep=0;
+        foreach(var snapshot in stack) {
+            long size=snapshot.Sum(s=>(long)BackupBundle.Walk(s).Count());
+            if(keep>=UndoLevels||(keep>0&&total+size>UndoStepBudget))break;
+            total+=size;keep++;
+        }
+        return keep==stack.Count?stack:new Stack<List<Step>>(stack.Take(keep).Reverse());
+    }
+    void ForgetHistory(Macro m) {undo.Remove(m.Id);redo.Remove(m.Id);}
     void Mutate(Action change,int selection) {
         var old=current.Steps.ToArray();Snapshot(current);redo.Remove(current.Id);change();
         var previous=new HashSet<Step>(old);
@@ -424,7 +443,8 @@ internal sealed partial class Desk : Window {
     int Remap(Dictionary<Step,int> locations,Step step,int number) {int i;return locations.TryGetValue(step,out i)?i:Math.Min(number,current.Steps.Count);}
     void Undo() {
         Stack<List<Step>> stack;if(!redo.TryGetValue(current.Id,out stack))redo[current.Id]=stack=new Stack<List<Step>>();
-        stack.Push(current.Steps.Select(s=>s.Copy()).ToList());current.Steps=undo[current.Id].Pop();Changed(grid.SelectedIndex);Note("마지막 동작 편집을 되돌렸습니다.");}
+        stack.Push(current.Steps.Select(s=>s.Copy()).ToList());redo[current.Id]=Bounded(stack);
+        current.Steps=undo[current.Id].Pop();Changed(grid.SelectedIndex);Note("마지막 동작 편집을 되돌렸습니다.");}
     string Unique(string proposed) {
         if(proposed.Length>88)proposed=proposed.Substring(0,88);
         string name=proposed;int i=2;
@@ -786,6 +806,14 @@ internal sealed partial class Desk : Window {
     void Balloon(string title,string detail) {if(tray!=null)tray.ShowBalloonTip(1800,title,detail,Forms.ToolTipIcon.Info);}
     void ShowDesk() {Show();WindowState=WindowState.Normal;Activate();}
     internal void EndSession() {closing=true;Stop(false);}
+    // A UI exception must not leave playback or a recording hook running unattended.
+    internal void RecoverFromError(Exception error) {
+        try {
+            if(recorder!=null)FinishRecording(false);
+            else if(run!=null)run.Cancel();
+        } catch(Exception stopError) {ErrorLog.Write("정지 처리 실패",stopError);}
+        try {Note("예상하지 못한 오류가 발생해 작업을 멈췄습니다: "+error.Message,true);} catch {}
+    }
     static bool IsSchedule(string text) {
         int n;DateTime t;
         return text.StartsWith("+")?int.TryParse(text.Substring(1),out n)&&n>=1&&n<=1440:
@@ -887,6 +915,19 @@ internal sealed partial class Desk : Window {
         var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(bmp));using(var file=File.Create(path))png.Save(file);
     }
 }
+internal static class ErrorLog {
+    internal const long MaxBytes=256*1024;
+    internal static string Path=System.IO.Path.Combine(Storage.Home,"error.log");
+    internal static void Write(string context,Exception error) {
+        try {
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path));
+            var info=new FileInfo(Path);
+            if(info.Exists&&info.Length>MaxBytes)File.Delete(Path);
+            File.AppendAllText(Path,DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+"  "+context+Environment.NewLine+
+                (error==null?"(정보 없음)":error.ToString())+Environment.NewLine+Environment.NewLine,Encoding.UTF8);
+        } catch {}
+    }
+}
 internal static class Program {
     [STAThread] static void Main(string[] args) {
         try {
@@ -912,6 +953,13 @@ internal static class Program {
                 if(!first){if(!background)MessageBox.Show("오토 매크로가 이미 실행 중입니다. 작업 표시줄 알림 영역에서 여세요.","오토 매크로");return;}
                 var desk=new Desk(false);
                 app.MainWindow=desk;
+                app.DispatcherUnhandledException+=(s,e)=>{
+                    ErrorLog.Write("화면 처리 오류",e.Exception);
+                    e.Handled=true;
+                    desk.RecoverFromError(e.Exception);
+                };
+                AppDomain.CurrentDomain.UnhandledException+=(s,e)=>ErrorLog.Write("종료 오류",e.ExceptionObject as Exception);
+                TaskScheduler.UnobservedTaskException+=(s,e)=>{ErrorLog.Write("백그라운드 작업 오류",e.Exception);e.SetObserved();};
                 app.SessionEnding+=(s,e)=>desk.EndSession();
                 if(background)new WindowInteropHelper(desk).EnsureHandle();
                 else {
@@ -921,6 +969,7 @@ internal static class Program {
                 app.Run();
             }
         } catch(Exception e) {
+            if(args.Length==0||args[0]=="--background")ErrorLog.Write("시작 오류",e);
             if(args.Length>1)File.WriteAllText(args[1]+".error",e.ToString());
             else MessageBox.Show(e.Message,"오토 매크로를 열 수 없습니다.",MessageBoxButton.OK,MessageBoxImage.Error);
             Environment.ExitCode=1;
